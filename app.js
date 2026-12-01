@@ -564,6 +564,7 @@
       daily: {},          // 'YYYY-MM-DD' -> { answers, newItems }
       customItems: [],    // własne materiały dodane w aplikacji (id z prefiksem "c-")
       deletedCustom: {},  // id -> czas usunięcia (tombstones, żeby synchronizacja nie przywracała usuniętych)
+      privateSubjects: {}, // własne przedmioty konta: klucz "priv_…" -> { label, icon, ts, deleted? } (tylko w tym stanie, nie w repo)
       badges: {},         // odznaka ('cat:<kategoria>', 'mission:<przedmiot>:<dzień>') -> dzień zdobycia
       records: {},        // rekordy, np. run = najdłuższa seria poprawnych odpowiedzi
       settings: {
@@ -594,6 +595,7 @@
         daily: s.daily || {},
         customItems: s.customItems || [],
         deletedCustom: s.deletedCustom || {},
+        privateSubjects: s.privateSubjects || {},
         badges: s.badges || {},
         records: s.records || {},
       };
@@ -603,6 +605,27 @@
   }
 
   let state = loadState();
+
+  // Prywatne przedmioty: definicja żyje tylko w stanie konta (localStorage + wiersz progress w Supabase),
+  // więc ani nazwa, ani karty nie trafiają do repozytorium. Wpinamy je do SUBJECTS/CATEGORIES w locie.
+  const PRIVATE_PREFIX = 'priv_';
+  let PRIVATE_KEYS = [];
+  const isPrivateSubject = (key) => String(key || '').startsWith(PRIVATE_PREFIX);
+  function registerPrivateSubjects() {
+    for (const k of PRIVATE_KEYS) { delete SUBJECTS[k]; delete CATEGORIES[k + '_other']; }
+    const list = Object.entries(state.privateSubjects || {})
+      .filter(([k, d]) => isPrivateSubject(k) && d && !d.deleted && String(d.label || '').trim())
+      .sort((a, b) => (a[1].created || a[1].ts || 0) - (b[1].created || b[1].ts || 0));
+    PRIVATE_KEYS = list.map(([k]) => k);
+    for (const [k, d] of list) {
+      SUBJECTS[k] = {
+        label: String(d.label).trim(), icon: d.icon || '🔒', tagline: 'Prywatny przedmiot — widoczny tylko na Twoim koncie', lang: 'pl',
+        private: true, types: ['qa', 'cloze', 'order', 'apply'], defaultType: 'qa', defaultCategory: k + '_other',
+      };
+      CATEGORIES[k + '_other'] = { subject: k, label: 'Ogólne', short: 'Ogólne', pl: 'wszystkie karty', icon: '📘' };
+    }
+  }
+  registerPrivateSubjects();
 
   // Odcisk ustawień (bez motywu, który jest per urządzenie) — wykrywa zmianę ustawień do synchronizacji.
   const settingsFp = () => JSON.stringify({ ...state.settings, theme: null });
@@ -635,7 +658,7 @@
   }
 
   const currentLevel = () => (LEVELS[state.settings.level] ? state.settings.level : DEFAULT_LEVEL);
-  const levelSubjects = () => LEVELS[currentLevel()].subjects;
+  const levelSubjects = () => [...LEVELS[currentLevel()].subjects, ...PRIVATE_KEYS];
   const currentSubject = () => (levelSubjects().includes(state.settings.subject) ? state.settings.subject : levelSubjects()[0]);
   const subjectOf = (raw) => (raw.subject && SUBJECTS[raw.subject] ? raw.subject
     : CATEGORIES[raw.category] ? CATEGORIES[raw.category].subject : DEFAULT_SUBJECT);
@@ -2653,6 +2676,63 @@
   }
 
   // ----- Ustawienia
+  // Karta „Prywatne przedmioty” w Ustawieniach: dodawanie, zmiana nazwy i usuwanie przedmiotów konta.
+  const PRIVATE_ICONS = ['🔒', '💼', '🏢', '📊', '📈', '🧾', '⚙️', '🗂️', '💡', '🌐'];
+  function privateSubjectsCard() {
+    const nameIn = h('input', { type: 'text', maxlength: '40', placeholder: 'np. nazwa projektu lub firmy', 'aria-label': 'Nazwa przedmiotu' });
+    const iconSel = h('select', { 'aria-label': 'Ikona' }, PRIVATE_ICONS.map((i) => h('option', { value: i }, i)));
+    const add = () => {
+      const label = nameIn.value.trim();
+      if (!label) { nameIn.focus(); return; }
+      if (PRIVATE_KEYS.some((k) => SUBJECTS[k].label.toLowerCase() === label.toLowerCase())) { toast('Taki przedmiot już jest'); return; }
+      const key = PRIVATE_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const now = Date.now();
+      state.privateSubjects = { ...state.privateSubjects, [key]: { label, icon: iconSel.value, ts: now, created: now } };
+      registerPrivateSubjects();
+      state.settings.subject = key;
+      save();
+      rebuildVocab();
+      renderNav();
+      toast(`Dodano przedmiot ${label} 🔒`);
+      route();
+    };
+    nameIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
+    const rename = (key) => {
+      const d = state.privateSubjects[key];
+      const label = (prompt('Nowa nazwa przedmiotu:', d.label) || '').trim();
+      if (!label || label === d.label) return;
+      state.privateSubjects = { ...state.privateSubjects, [key]: { ...d, label, ts: Date.now() } };
+      registerPrivateSubjects(); save(); renderNav(); route();
+    };
+    const remove = (key) => {
+      const d = state.privateSubjects[key];
+      const ids = state.customItems.filter((c) => c.subject === key).map((c) => c.id);
+      if (!confirm(`Usunąć przedmiot „${d.label}”${ids.length ? ` i ${ids.length} ${plural(ids.length, 'kartę', 'karty', 'kart')} z postępem nauki` : ''}? Zniknie też na innych urządzeniach po synchronizacji.`)) return;
+      const ts = Date.now();
+      const del = new Set(ids);
+      state.deletedCustom = { ...state.deletedCustom };
+      for (const id of del) { state.deletedCustom[id] = ts; delete state.progress[id]; }
+      state.customItems = state.customItems.filter((c) => !del.has(c.id));
+      state.privateSubjects = { ...state.privateSubjects, [key]: { label: '', deleted: true, ts } };
+      registerPrivateSubjects(); save(); rebuildVocab(); renderNav(); toast('Usunięto'); route();
+    };
+    return h('div', { class: 'card' },
+      h('h2', null, '🔒 Prywatne przedmioty'),
+      h('p', { class: 'muted small' }, 'Własne przedmioty, np. do nauki w pracy. Nazwa i karty zapisują się tylko na Twoim koncie ',
+        '(to urządzenie i Twój wiersz w bazie, chroniony hasłem konta). Nie ma ich w kodzie aplikacji ani we wspólnych materiałach. ',
+        'Uwaga: jeśli Twoje konto jest dołączone do rodziny jako dziecko, rodzic może odczytać Twoje dane.'),
+      PRIVATE_KEYS.map((k) => {
+        const n = VOCAB.filter((i) => i.subject === k).length;
+        return h('div', { class: 'setting' },
+          h('div', { class: 'txt' }, h('b', null, `${SUBJECTS[k].icon} ${SUBJECTS[k].label}`), h('span', { class: 'muted small' }, `${n} ${plural(n, 'karta', 'karty', 'kart')}`)),
+          h('div', { class: 'row' },
+            h('button', { class: 'btn btn-ghost', onClick: () => rename(k) }, 'Zmień nazwę'),
+            h('button', { class: 'btn btn-danger', onClick: () => remove(k) }, 'Usuń')));
+      }),
+      h('div', { class: 'row', style: 'margin-top:10px' }, iconSel, nameIn,
+        h('button', { class: 'btn btn-primary', onClick: add }, '➕ Dodaj przedmiot')));
+  }
+
   function renderSettings(view) {
     const fileInput = h('input', { type: 'file', accept: 'application/json,.json', class: 'hidden', onChange: importProgress });
     const learned = Object.keys(state.progress).length;
@@ -2686,6 +2766,7 @@
           h('div', { class: 'txt' }, h('b', null, 'Długość szybkiej sesji'), h('span', { class: 'muted small' }, 'Liczba słów w jednej sesji')),
           h('select', { 'aria-label': 'Długość sesji', value: String(state.settings.sessionSize), onChange: (e) => { state.settings.sessionSize = Number(e.target.value); save(); } },
             [10, 12, 15].map((n) => h('option', { value: String(n) }, String(n)))))),
+      privateSubjectsCard(),
       h('div', { class: 'card' },
         h('h2', null, '📚 Moje materiały'),
         h('p', { class: 'muted small' }, state.customItems.length
@@ -2895,6 +2976,7 @@
     const addedAt = new Date().toISOString();
     const source = pending.source;
     const added = rows.map((r, i) => ({ ...r.item, id: `${shared ? 's' : 'c'}-${stamp}-${i}`, source, addedAt }));
+    if (shared && added.some((a) => isPrivateSubject(subjectOf(a)))) { toast('Karty prywatnego przedmiotu zapisują się tylko na Twoim koncie.'); return false; }
     if (shared) {
       if (!canShare()) { toast('Udostępnianie wymaga zalogowania (Ustawienia → Synchronizacja).'); return false; }
       const author = state.settings.name.trim() || (sync.user.email || '').split('@')[0];
@@ -3026,10 +3108,13 @@
         if (await commitPending(matUi.visibility === 'shared')) { drawPreview(); drawManage(); } else updateBtn();
       });
       updateBtn();
-      if (!canShare()) matUi.visibility = 'private';
+      const privOnly = isPrivateSubject(matUi.subject) || rows.some((r) => r.item && isPrivateSubject(subjectOf(r.item)));
+      if (!canShare() || privOnly) matUi.visibility = 'private';
       const visHint = h('p', { class: 'muted small', style: 'margin:6px 0 0' });
       const drawVisHint = () => {
-        visHint.textContent = !canShare()
+        visHint.textContent = privOnly
+          ? 'Prywatny przedmiot: karty zapisują się tylko na Twoim koncie (nie trafiają do wspólnych materiałów ani do repozytorium).'
+          : !canShare()
           ? 'Udostępnianie wszystkim wymaga zalogowania (Ustawienia → Synchronizacja).'
           : matUi.visibility === 'shared'
             ? 'Wpisy zobaczą wszyscy użytkownici aplikacji. Usunąć je możesz tylko Ty.'
@@ -3039,7 +3124,7 @@
       const vis = seg([['private', '🔒 Tylko dla mnie'], ['shared', '👥 Dla wszystkich']], matUi.visibility, (v) => { matUi.visibility = v; drawVisHint(); });
       vis.classList.add('seg-full');
       vis.style.marginBottom = '0';
-      if (!canShare()) vis.querySelectorAll('button').forEach((b) => { if (!b.classList.contains('active')) b.disabled = true; });
+      if (!canShare() || privOnly) vis.querySelectorAll('button').forEach((b) => { if (!b.classList.contains('active')) b.disabled = true; });
       previewCard.replaceChildren(h('div', null,
         h('h2', null, 'Podgląd przed zapisem'),
         h('p', { class: 'muted small' }, 'Źródło: ', h('b', null, pending.source),
@@ -3375,6 +3460,11 @@
     const deletedCustom = { ...(remote.deletedCustom || {}) };
     for (const [id, t] of Object.entries(local.deletedCustom || {})) deletedCustom[id] = Math.max(t, deletedCustom[id] || 0);
     for (const id of Object.keys(deletedCustom)) delete progress[id];
+    // prywatne przedmioty: dla każdego klucza wygrywa nowsza wersja (usunięcie to wpis z deleted)
+    const privateSubjects = { ...(remote.privateSubjects || {}) };
+    for (const [k, d] of Object.entries(local.privateSubjects || {})) {
+      if (!privateSubjects[k] || (d.ts || 0) >= (privateSubjects[k].ts || 0)) privateSubjects[k] = d;
+    }
     const custom = new Map();
     for (const it of [...(remote.customItems || []), ...(local.customItems || [])]) {
       if (it && it.id && !deletedCustom[it.id]) custom.set(it.id, it);
@@ -3388,7 +3478,7 @@
     const records = [remote.records || {}, local.records || {}].filter((r) => (r.ts || 0) >= resetAt)
       .reduce((a, r) => ((r.run || 0) > (a.run || 0) ? r : a), {});
     return {
-      ...local, progress, daily, settings, resetAt, deletedCustom, badges, records,
+      ...local, progress, daily, settings, resetAt, deletedCustom, privateSubjects, badges, records,
       settingsTs: Math.max(local.settingsTs || 0, remote.settingsTs || 0),
       customItems: [...custom.values()],
     };
@@ -3413,7 +3503,7 @@
       const { data, error } = await sync.client.from('progress').select('state').eq('user_id', sync.user.id).maybeSingle();
       if (error) throw error;
       const before = JSON.stringify(state.progress);
-      const customFp = () => state.customItems.map((c) => c.id).join();
+      const customFp = () => state.customItems.map((c) => c.id).join() + '|' + JSON.stringify(state.privateSubjects || {});
       const customBefore = customFp();
       const levelBefore = state.settings.level;
       if (data && data.state) {
@@ -3423,7 +3513,7 @@
         applyParentMode();
       }
       const customChanged = customFp() !== customBefore;
-      if (customChanged) rebuildVocab();
+      if (customChanged) { registerPrivateSubjects(); rebuildVocab(); renderNav(); }
       sync.dirty = false;
       const { error: upErr } = await sync.client.from('progress')
         .upsert({ user_id: sync.user.id, state, updated_at: new Date().toISOString() });
