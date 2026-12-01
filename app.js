@@ -610,9 +610,15 @@
   // więc ani nazwa, ani karty nie trafiają do repozytorium. Wpinamy je do SUBJECTS/CATEGORIES w locie.
   const PRIVATE_PREFIX = 'priv_';
   let PRIVATE_KEYS = [];
+  let PRIVATE_CATS = [];
   const isPrivateSubject = (key) => String(key || '').startsWith(PRIVATE_PREFIX);
+  // Kategorie z importu do prywatnego przedmiotu dostają klucz "<przedmiot>__<nazwa>" (bez kolizji z innymi przedmiotami).
+  const privateCatKey = (subject, cat) => `${subject}__${String(cat).trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '') || 'inne'}`;
+  const privateCatLabel = (name) => { const t = String(name).replace(/[_-]+/g, ' ').trim(); return t.charAt(0).toUpperCase() + t.slice(1); };
   function registerPrivateSubjects() {
     for (const k of PRIVATE_KEYS) { delete SUBJECTS[k]; delete CATEGORIES[k + '_other']; }
+    for (const c of PRIVATE_CATS) delete CATEGORIES[c];
+    PRIVATE_CATS = [];
     const list = Object.entries(state.privateSubjects || {})
       .filter(([k, d]) => isPrivateSubject(k) && d && !d.deleted && String(d.label || '').trim())
       .sort((a, b) => (a[1].created || a[1].ts || 0) - (b[1].created || b[1].ts || 0));
@@ -623,6 +629,13 @@
         private: true, types: ['qa', 'cloze', 'order', 'apply'], defaultType: 'qa', defaultCategory: k + '_other',
       };
       CATEGORIES[k + '_other'] = { subject: k, label: 'Ogólne', short: 'Ogólne', pl: 'wszystkie karty', icon: '📘' };
+    }
+    for (const it of state.customItems || []) {
+      const cat = it && it.category;
+      if (!cat || CATEGORIES[cat] || !SUBJECTS[it.subject] || !SUBJECTS[it.subject].private || !String(cat).startsWith(it.subject + '__')) continue;
+      const label = privateCatLabel(it.catLabel || String(cat).slice(it.subject.length + 2));
+      CATEGORIES[cat] = { subject: it.subject, label, short: label, pl: '', icon: '📁' };
+      PRIVATE_CATS.push(cat);
     }
   }
   registerPrivateSubjects();
@@ -816,7 +829,9 @@
     const subject = subjectOf(raw);
     const subj = SUBJECTS[subject];
     if (!subj.types.includes(raw.type)) errs.push(`Typ „${raw.type}” nie jest dostępny w przedmiocie ${subj.label}`);
-    if (filled(raw.category) && !CATEGORIES[raw.category]) errs.push(`Nieznana kategoria „${raw.category}”`);
+    const newPrivCat = subj.private && filled(raw.category) && String(raw.category).startsWith(subject + '__');
+    if (newPrivCat) { /* nowa kategoria prywatnego przedmiotu — zostanie założona przy zapisie */ }
+    else if (filled(raw.category) && !CATEGORIES[raw.category]) errs.push(`Nieznana kategoria „${raw.category}”`);
     else if (filled(raw.category) && !catOf(raw.category, subject)) errs.push(`Kategoria „${raw.category}” nie należy do przedmiotu ${subj.label}`);
     for (const f of FIELDS[raw.type]) {
       if (f.req && !filled(raw[f.key])) errs.push(`Brak pola ${f.key} (${f.label.toLowerCase()})`);
@@ -960,6 +975,7 @@
 
   // Scala słownik z własnymi materiałami — wołane też po dodaniu/usunięciu i po synchronizacji.
   function rebuildVocab() {
+    registerPrivateSubjects();
     const gone = state.deletedCustom || {};
     VOCAB = [...BASE_ITEMS, ...state.customItems, ...SHARED].filter((c) => !gone[c.id]).map(prepareItem).filter(Boolean);
     BY_ID.clear();
@@ -2904,6 +2920,11 @@
     // Bez pola subject wpis trafia do przedmiotu importu (kategoria z innego przedmiotu = błąd w podglądzie).
     if (!filled(out.subject)) out.subject = subject;
     if (!filled(out.category) && SUBJECTS[out.subject]) out.category = defaultCat(out.type, out.subject);
+    // prywatny przedmiot: dowolna kategoria z pliku staje się jego własną kategorią
+    if (SUBJECTS[out.subject] && SUBJECTS[out.subject].private && !catOf(out.category, out.subject)) {
+      if (!String(out.category).startsWith(out.subject + '__')) out.catLabel = out.catLabel || String(out.category);
+      out.category = privateCatKey(out.subject, out.catLabel || String(out.category).slice(out.subject.length + 2));
+    }
     if (out.difficulty != null) out.difficulty = Math.min(3, Math.max(1, Number(out.difficulty) || 1));
     return out;
   }
@@ -3215,7 +3236,7 @@
       cb,
       h('span', { class: 'pv-body' },
         h('span', null, h('b', null, label), p && p._answer ? h('span', { class: 'muted' }, ' — ' + p._answer) : null),
-        h('span', { class: 'pv-meta' }, `poz. ${r.line} · ${r.item.type ? typeLabel(r.item.type, subjectOf(r.item)) : 'brak typu'} · ${cat ? cat.label : r.item.category || '—'}`),
+        h('span', { class: 'pv-meta' }, `poz. ${r.line} · ${r.item.type ? typeLabel(r.item.type, subjectOf(r.item)) : 'brak typu'} · ${cat ? cat.label : r.item.catLabel ? privateCatLabel(r.item.catLabel) + ' (nowa kategoria)' : r.item.category || '—'}`),
         r.errors.map((e) => h('span', { class: 'pv-msg bad' }, '✗ ' + e)),
         r.dup ? h('span', { class: 'pv-msg warn' }, '⚠ Duplikat: ' + r.dup) : null,
         r.warnings.map((w) => h('span', { class: 'pv-msg' }, 'ℹ ' + w))));
